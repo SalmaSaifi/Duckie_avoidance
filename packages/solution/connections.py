@@ -8,7 +8,7 @@ Behavior:
 - White on LEFT side of image -> increase RIGHT motor (turn right to avoid)
 - White on RIGHT side of image -> increase LEFT motor (turn left to avoid)
 
-Zone critique: la moitié inférieure de l'image (y > H/2)
+Zone critique: le tiers inférieur de l'image (y > 2H/3)
 """
 
 from typing import Tuple
@@ -32,8 +32,8 @@ def get_motor_left_matrix(shape: Tuple[int, int]) -> np.ndarray:
     H, W = shape
     res = np.zeros(shape, dtype=np.float32)
     
-    # Critical zone is bottom 1/2 (starts at H/2)
-    critical_zone_start = H // 2
+    # Critical zone is bottom 1/3 (starts at 2H/3)
+    critical_zone_start = (2 * H) // 3
     mid_w = W // 2
     
     # Top 1/4 (far away): minimal response
@@ -65,8 +65,8 @@ def get_motor_right_matrix(shape: Tuple[int, int]) -> np.ndarray:
     H, W = shape
     res = np.zeros(shape, dtype=np.float32)
     
-    # Critical zone is bottom 1/2 (starts at H/2)
-    critical_zone_start = H // 2
+    # Critical zone is bottom 1/3 (starts at 2H/3)
+    critical_zone_start = (2 * H) // 3
     mid_w = W // 2
     
     # Top 1/4 (far away): minimal response

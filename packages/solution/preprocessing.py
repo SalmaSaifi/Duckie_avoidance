@@ -37,22 +37,22 @@ def create_white_mask(image_shape: Tuple[int, int], bboxes: List[List[float]]) -
 
 def is_in_critical_zone(bbox: List[float], image_height: int) -> bool:
     """
-    Check if a bounding box is in the critical zone (bottom 1/2 of image).
+    Check if a bounding box is in the critical zone (bottom 1/3 of image).
     
     The critical zone is where the duckie is close enough to require avoidance.
-    Image divided in 2: top 1/2 = safe, bottom 1/2 = critical
+    Image divided in 3: top 2/3 = safe, bottom 1/3 = critical
     
     Args:
         bbox: Bounding box [x1, y1, x2, y2]
         image_height: Height of the image
     
     Returns:
-        bool: True if bbox bottom (y2) is in bottom 1/2 of image
+        bool: True if bbox bottom (y2) is in bottom 1/3 of image
     """
     _, _, _, y2 = bbox
-    critical_y = image_height / 2  # Top 1/2 is safe
+    critical_y = (2 * image_height) / 3  # Top 2/3 is safe
     
-    # Duckie is in critical zone if its bottom edge is below H/2
+    # Duckie is in critical zone if its bottom edge is below 2H/3
     return y2 > critical_y
 
 

@@ -177,7 +177,7 @@ class ObjectDetectionNode(DTROS):
         normalized_x = (avg_center_x - image_width / 2) / (image_width / 2)
         
         # Invert and apply gain
-        omega = normalized_x * 6.0
+        omega = normalized_x * 3.0
         
         return omega
     
