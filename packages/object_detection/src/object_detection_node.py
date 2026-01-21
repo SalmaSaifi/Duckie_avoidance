@@ -90,10 +90,10 @@ class ObjectDetectionNode(DTROS):
         
         # === Debug image saving ===
         self.save_debug_images = True  # Enable debug image saving
-        # Try multiple paths - /data/ is usually mounted from host
+        # Try multiple paths - /tmp/duckietown is usually persisted
         possible_paths = [
+            "/tmp/duckietown/debug_images",
             "/data/debug_images",
-            "/code/catkin_ws/src/object-detection/assets/debug_images",
             "/tmp/braitenberg_debug"
         ]
         self.debug_dir = None
@@ -360,9 +360,15 @@ class ObjectDetectionNode(DTROS):
             x1, y1, x2, y2 = map(int, bbox)
             cv2.rectangle(debug_img, (x1, y1), (x2, y2), (0, 0, 255), 3)
         
-        # State text with omega value
-        state_color = (0, 0, 255) if self.state == "AVOID" else (0, 255, 0)
-        cv2.putText(debug_img, f"State: {self.state} (Braitenberg)", (10, 30), font, 0.8, state_color, 2)
+        # State text - show which algorithm is active
+        if self.state == "AVOID":
+            state_label = "AVOID (Braitenberg)"
+            state_color = (0, 0, 255)  # Red
+        else:
+            state_label = "CRUISE (YOLO surveillance)"
+            state_color = (0, 255, 0)  # Green
+        
+        cv2.putText(debug_img, f"State: {state_label}", (10, 30), font, 0.8, state_color, 2)
         cv2.putText(debug_img, f"v={self.last_v:.2f} omega={self.last_omega:.2f}", (10, 60), font, 0.7, (255, 255, 255), 2)
         
         # Show explicit omega=0 message when in CRUISE
