@@ -90,9 +90,33 @@ class ObjectDetectionNode(DTROS):
         
         # === Debug image saving ===
         self.save_debug_images = True  # Enable debug image saving
-        self.debug_dir = "/code/catkin_ws/src/object-detection/assets/debug_images"
+        # Try multiple paths - /data/ is usually mounted from host
+        possible_paths = [
+            "/data/debug_images",
+            "/code/catkin_ws/src/object-detection/assets/debug_images",
+            "/tmp/braitenberg_debug"
+        ]
+        self.debug_dir = None
+        for path in possible_paths:
+            try:
+                os.makedirs(path, exist_ok=True)
+                # Test write permission
+                test_file = os.path.join(path, ".test")
+                with open(test_file, 'w') as f:
+                    f.write("test")
+                os.remove(test_file)
+                self.debug_dir = path
+                self.log(f"Debug images will be saved to: {path}")
+                break
+            except Exception as e:
+                self.log(f"Cannot use {path}: {e}")
+        
+        if self.debug_dir is None:
+            self.debug_dir = "/tmp/braitenberg_debug"
+            os.makedirs(self.debug_dir, exist_ok=True)
+            self.log(f"Fallback debug dir: {self.debug_dir}")
+        
         self.debug_image_counter = 0
-        self._init_debug_dir()
         
         # === YOLO Model ===
         aido_eval = rospy.get_param("~AIDO_eval", False)
