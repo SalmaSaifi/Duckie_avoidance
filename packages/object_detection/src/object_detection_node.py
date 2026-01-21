@@ -7,11 +7,16 @@ This node combines YOLO object detection with Braitenberg avoidance:
 2. If duckie in critical zone -> create WHITE mask from bounding boxes
 3. Feed mask to Braitenberg matrices to compute motor commands
 4. Publish (v, omega) to robot
+
+BUG FIX: Explicit omega=0 reset when returning to CRUISE mode to prevent drift.
+DEBUG: Saves original image and binary mask to /tmp/braitenberg_debug/ when avoiding.
 """
 
 import cv2
 import numpy as np
 import rospy
+import os
+from datetime import datetime
 
 from duckietown.dtros import DTROS, NodeType, TopicType
 from duckietown_msgs.msg import Twist2DStamped, EpisodeStart
@@ -80,8 +85,14 @@ class ObjectDetectionNode(DTROS):
         # === Parameters ===
         self.v_cruise = rospy.get_param("~speed", 0.4)
         self.v_avoid = 0.25  # Speed during avoidance
-        self.gain_omega = 4.0  # Braitenberg omega gain (reduced for smoother turns)
+        self.gain_omega = 4.0  # Braitenberg omega gain
         self._debug = rospy.get_param("~debug", False)
+        
+        # === Debug image saving ===
+        self.save_debug_images = True  # Enable debug image saving
+        self.debug_dir = "/code/catkin_ws/src/object-detection/assets/debug_images"
+        self.debug_image_counter = 0
+        self._init_debug_dir()
         
         # === YOLO Model ===
         aido_eval = rospy.get_param("~AIDO_eval", False)
@@ -92,6 +103,7 @@ class ObjectDetectionNode(DTROS):
         
         # === State ===
         self.state = "CRUISE"  # CRUISE or AVOID
+        self.prev_state = "CRUISE"  # Track previous state for transition detection
         self.frame_id = 0
         self.last_v = self.v_cruise
         self.last_omega = 0.0
@@ -103,13 +115,25 @@ class ObjectDetectionNode(DTROS):
         
         self.initialized = True
         self.log("Initialized with YOLO + Braitenberg Fusion!")
+        self.log(f"Debug images will be saved to: {self.debug_dir}")
+    
+    def _init_debug_dir(self):
+        """Create debug directory if it doesn't exist."""
+        try:
+            os.makedirs(self.debug_dir, exist_ok=True)
+            self.log(f"Debug directory ready: {self.debug_dir}")
+        except Exception as e:
+            self.logerr(f"Could not create debug directory: {e}")
+            self.save_debug_images = False
     
     def cb_episode_start(self, msg):
         """Reset state on new episode."""
         self.state = "CRUISE"
+        self.prev_state = "CRUISE"
         self.last_v = self.v_cruise
-        self.last_omega = 0.0
-        self.log("Episode started - reset to CRUISE mode")
+        self.last_omega = 0.0  # EXPLICIT RESET
+        self.debug_image_counter = 0
+        self.log("Episode started - RESET to CRUISE mode (omega=0)")
     
     def _init_braitenberg_matrices(self, shape):
         """Initialize Braitenberg matrices for given image shape."""
@@ -175,23 +199,34 @@ class ObjectDetectionNode(DTROS):
             ]
             all_bboxes.append(scaled_bbox)
             
-            # Check if in critical zone (bottom 1/3)
+            # Check if in critical zone (bottom 1/2)
             if is_in_critical_zone(scaled_bbox, H):
                 critical_bboxes.append(scaled_bbox)
+        
+        # Save previous state for transition detection
+        self.prev_state = self.state
         
         # Decide mode and compute commands
         if len(critical_bboxes) > 0:
             # AVOID mode: Use Braitenberg on WHITE mask
             self.state = "AVOID"
-            v, omega = self._braitenberg_control(critical_bboxes, H, W)
+            v, omega, mask = self._braitenberg_control(critical_bboxes, H, W)
             self.last_v = v
             self.last_omega = omega
             self.log(f"BRAITENBERG: v={v:.2f}, omega={omega:.2f}")
+            
+            # Save debug images when avoiding
+            if self.save_debug_images:
+                self._save_debug_images(rgb, mask)
         else:
-            # CRUISE mode: Go straight
+            # CRUISE mode: Go straight with EXPLICIT omega=0
             self.state = "CRUISE"
             self.last_v = self.v_cruise
-            self.last_omega = 0.0
+            self.last_omega = 0.0  # <<<< EXPLICIT RESET TO ZERO - FIX FOR DRIFT
+            
+            # Log transition from AVOID to CRUISE
+            if self.prev_state == "AVOID":
+                self.log("TRANSITION: AVOID -> CRUISE | omega RESET to 0.0")
         
         # Publish command
         self._publish_cmd(self.last_v, self.last_omega, image_msg.header)
@@ -207,6 +242,9 @@ class ObjectDetectionNode(DTROS):
         1. Create WHITE mask from bounding boxes
         2. Multiply mask with motor matrices
         3. Compute differential drive (v, omega)
+        
+        Returns:
+            tuple: (v, omega, mask) - velocity, angular velocity, and the binary mask
         """
         # Create WHITE mask from duckie bounding boxes
         mask = create_white_mask((H, W), bboxes)
@@ -232,14 +270,50 @@ class ObjectDetectionNode(DTROS):
         # Clamp omega to reasonable range
         omega = np.clip(omega, -4.0, 4.0)
         
-        return v, omega
+        return v, omega, mask
+    
+    def _save_debug_images(self, rgb_image, mask):
+        """
+        Save debug images to disk for analysis.
+        
+        Saves:
+        - Original RGB image received by Braitenberg
+        - Binary mask (black background + white bounding boxes)
+        """
+        try:
+            self.debug_image_counter += 1
+            timestamp = datetime.now().strftime("%H%M%S_%f")[:-3]  # HHmmss_mmm
+            
+            # Convert RGB to BGR for cv2.imwrite
+            bgr_image = rgb_image[..., ::-1]
+            
+            # Save original image
+            original_path = os.path.join(
+                self.debug_dir, 
+                f"debug_{self.debug_image_counter:04d}_{timestamp}_original.jpg"
+            )
+            cv2.imwrite(original_path, bgr_image)
+            
+            # Save binary mask
+            mask_path = os.path.join(
+                self.debug_dir, 
+                f"debug_{self.debug_image_counter:04d}_{timestamp}_mask.jpg"
+            )
+            cv2.imwrite(mask_path, mask)
+            
+            # Log every 10th save to avoid spam
+            if self.debug_image_counter % 10 == 1:
+                self.log(f"Debug images saved: {original_path}")
+                
+        except Exception as e:
+            self.logerr(f"Failed to save debug images: {e}")
     
     def _publish_cmd(self, v, omega, header):
         """Publish velocity command to robot."""
         msg = Twist2DStamped()
         msg.header = header
-        msg.v = v
-        msg.omega = omega
+        msg.v = float(v)
+        msg.omega = float(omega)
         self.pub_car_cmd.publish(msg)
     
     def _publish_debug_image(self, rgb, all_bboxes, critical_bboxes, H, W):
@@ -262,10 +336,14 @@ class ObjectDetectionNode(DTROS):
             x1, y1, x2, y2 = map(int, bbox)
             cv2.rectangle(debug_img, (x1, y1), (x2, y2), (0, 0, 255), 3)
         
-        # State text
+        # State text with omega value
         state_color = (0, 0, 255) if self.state == "AVOID" else (0, 255, 0)
         cv2.putText(debug_img, f"State: {self.state} (Braitenberg)", (10, 30), font, 0.8, state_color, 2)
-        cv2.putText(debug_img, f"v={self.last_v:.2f} w={self.last_omega:.2f}", (10, 60), font, 0.7, (255, 255, 255), 2)
+        cv2.putText(debug_img, f"v={self.last_v:.2f} omega={self.last_omega:.2f}", (10, 60), font, 0.7, (255, 255, 255), 2)
+        
+        # Show explicit omega=0 message when in CRUISE
+        if self.state == "CRUISE":
+            cv2.putText(debug_img, "STRAIGHT (omega=0)", (10, 90), font, 0.6, (0, 255, 0), 2)
         
         # Convert to BGR and publish
         bgr = debug_img[..., ::-1]
