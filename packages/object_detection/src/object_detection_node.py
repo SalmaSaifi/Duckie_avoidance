@@ -8,15 +8,14 @@ This node combines YOLO object detection with Braitenberg avoidance:
 3. Feed mask to Braitenberg matrices to compute motor commands
 4. Publish (v, omega) to robot
 
-BUG FIX: Explicit omega=0 reset when returning to CRUISE mode to prevent drift.
-DEBUG: Saves original image and binary mask to /tmp/braitenberg_debug/ when avoiding.
+States:
+- CRUISE: YOLO surveillance, robot goes straight (omega=0)
+- AVOID: Braitenberg control, robot turns to avoid duckie
 """
 
 import cv2
 import numpy as np
 import rospy
-import os
-from datetime import datetime
 
 from duckietown.dtros import DTROS, NodeType, TopicType
 from duckietown_msgs.msg import Twist2DStamped, EpisodeStart
@@ -88,36 +87,6 @@ class ObjectDetectionNode(DTROS):
         self.gain_omega = 4.0  # Braitenberg omega gain
         self._debug = rospy.get_param("~debug", False)
         
-        # === Debug image saving ===
-        self.save_debug_images = True  # Enable debug image saving
-        # Try multiple paths - /tmp/duckietown is usually persisted
-        possible_paths = [
-            "/tmp/duckietown/debug_images",
-            "/data/debug_images",
-            "/tmp/braitenberg_debug"
-        ]
-        self.debug_dir = None
-        for path in possible_paths:
-            try:
-                os.makedirs(path, exist_ok=True)
-                # Test write permission
-                test_file = os.path.join(path, ".test")
-                with open(test_file, 'w') as f:
-                    f.write("test")
-                os.remove(test_file)
-                self.debug_dir = path
-                self.log(f"Debug images will be saved to: {path}")
-                break
-            except Exception as e:
-                self.log(f"Cannot use {path}: {e}")
-        
-        if self.debug_dir is None:
-            self.debug_dir = "/tmp/braitenberg_debug"
-            os.makedirs(self.debug_dir, exist_ok=True)
-            self.log(f"Fallback debug dir: {self.debug_dir}")
-        
-        self.debug_image_counter = 0
-        
         # === YOLO Model ===
         aido_eval = rospy.get_param("~AIDO_eval", False)
         self.log("AIDO EVAL VAR: " + str(aido_eval))
@@ -139,16 +108,6 @@ class ObjectDetectionNode(DTROS):
         
         self.initialized = True
         self.log("Initialized with YOLO + Braitenberg Fusion!")
-        self.log(f"Debug images will be saved to: {self.debug_dir}")
-    
-    def _init_debug_dir(self):
-        """Create debug directory if it doesn't exist."""
-        try:
-            os.makedirs(self.debug_dir, exist_ok=True)
-            self.log(f"Debug directory ready: {self.debug_dir}")
-        except Exception as e:
-            self.logerr(f"Could not create debug directory: {e}")
-            self.save_debug_images = False
     
     def cb_episode_start(self, msg):
         """Reset state on new episode."""
@@ -156,7 +115,6 @@ class ObjectDetectionNode(DTROS):
         self.prev_state = "CRUISE"
         self.last_v = self.v_cruise
         self.last_omega = 0.0  # EXPLICIT RESET
-        self.debug_image_counter = 0
         self.log("Episode started - RESET to CRUISE mode (omega=0)")
     
     def _init_braitenberg_matrices(self, shape):
@@ -234,19 +192,15 @@ class ObjectDetectionNode(DTROS):
         if len(critical_bboxes) > 0:
             # AVOID mode: Use Braitenberg on WHITE mask
             self.state = "AVOID"
-            v, omega, mask = self._braitenberg_control(critical_bboxes, H, W)
+            v, omega = self._braitenberg_control(critical_bboxes, H, W)
             self.last_v = v
             self.last_omega = omega
             self.log(f"BRAITENBERG: v={v:.2f}, omega={omega:.2f}")
-            
-            # Save debug images when avoiding
-            if self.save_debug_images:
-                self._save_debug_images(rgb, mask)
         else:
             # CRUISE mode: Go straight with EXPLICIT omega=0
             self.state = "CRUISE"
             self.last_v = self.v_cruise
-            self.last_omega = 0.0  # <<<< EXPLICIT RESET TO ZERO - FIX FOR DRIFT
+            self.last_omega = 0.0  # EXPLICIT RESET TO ZERO - FIX FOR DRIFT
             
             # Log transition from AVOID to CRUISE
             if self.prev_state == "AVOID":
@@ -266,9 +220,6 @@ class ObjectDetectionNode(DTROS):
         1. Create WHITE mask from bounding boxes
         2. Multiply mask with motor matrices
         3. Compute differential drive (v, omega)
-        
-        Returns:
-            tuple: (v, omega, mask) - velocity, angular velocity, and the binary mask
         """
         # Create WHITE mask from duckie bounding boxes
         mask = create_white_mask((H, W), bboxes)
@@ -286,51 +237,13 @@ class ObjectDetectionNode(DTROS):
         right_norm = right_signal / total_white
         
         # Differential drive conversion
-        # v = constant avoid speed (keep moving forward)
-        # omega = difference between left and right signals
         v = self.v_avoid
         omega = (left_norm - right_norm) * self.gain_omega
         
         # Clamp omega to reasonable range
         omega = np.clip(omega, -4.0, 4.0)
         
-        return v, omega, mask
-    
-    def _save_debug_images(self, rgb_image, mask):
-        """
-        Save debug images to disk for analysis.
-        
-        Saves:
-        - Original RGB image received by Braitenberg
-        - Binary mask (black background + white bounding boxes)
-        """
-        try:
-            self.debug_image_counter += 1
-            timestamp = datetime.now().strftime("%H%M%S_%f")[:-3]  # HHmmss_mmm
-            
-            # Convert RGB to BGR for cv2.imwrite
-            bgr_image = rgb_image[..., ::-1]
-            
-            # Save original image
-            original_path = os.path.join(
-                self.debug_dir, 
-                f"debug_{self.debug_image_counter:04d}_{timestamp}_original.jpg"
-            )
-            cv2.imwrite(original_path, bgr_image)
-            
-            # Save binary mask
-            mask_path = os.path.join(
-                self.debug_dir, 
-                f"debug_{self.debug_image_counter:04d}_{timestamp}_mask.jpg"
-            )
-            cv2.imwrite(mask_path, mask)
-            
-            # Log every 10th save to avoid spam
-            if self.debug_image_counter % 10 == 1:
-                self.log(f"Debug images saved: {original_path}")
-                
-        except Exception as e:
-            self.logerr(f"Failed to save debug images: {e}")
+        return v, omega
     
     def _publish_cmd(self, v, omega, header):
         """Publish velocity command to robot."""
