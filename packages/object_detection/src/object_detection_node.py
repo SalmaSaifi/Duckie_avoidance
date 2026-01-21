@@ -247,8 +247,8 @@ class ObjectDetectionNode(DTROS):
         debug_img = rgb.copy()
         font = cv2.FONT_HERSHEY_SIMPLEX
         
-        # Draw critical zone line (at 2H/3)
-        critical_y = (2 * H) // 3
+        # Draw critical zone line (at H/2)
+        critical_y = H // 2
         cv2.line(debug_img, (0, critical_y), (W, critical_y), (255, 0, 255), 2)
         cv2.putText(debug_img, "CRITICAL ZONE", (10, critical_y + 20), font, 0.5, (255, 0, 255), 1)
         
