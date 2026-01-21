@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """
-Object Detection Node with Avoidance.
+Object Detection Node with Braitenberg Avoidance.
 
-This overrides the recipe's object_detection_node to implement
-avoidance instead of stopping.
+This node combines YOLO object detection with Braitenberg avoidance:
+1. YOLO detects duckies and provides bounding boxes
+2. If duckie in critical zone -> create WHITE mask from bounding boxes
+3. Feed mask to Braitenberg matrices to compute motor commands
+4. Publish (v, omega) to robot
 """
 
 import cv2
@@ -24,17 +27,23 @@ from solution.integration_activity import (
     filter_by_scores,
     filter_by_bboxes,
 )
+from solution.preprocessing import create_white_mask, is_in_critical_zone
+from solution.connections import get_motor_left_matrix, get_motor_right_matrix
 
 
 class ObjectDetectionNode(DTROS):
+    """
+    Fusion Agent combining YOLO detection with Braitenberg avoidance.
+    """
+    
     def __init__(self, node_name):
         super(ObjectDetectionNode, self).__init__(node_name=node_name, node_type=NodeType.PERCEPTION)
         self.initialized = False
-        self.log("Initializing ObjectDetectionNode with AVOIDANCE!")
+        self.log("Initializing with YOLO + Braitenberg Fusion!")
         
         self.veh = rospy.get_namespace().strip("/")
         
-        # Publishers
+        # === Publishers ===
         car_cmd_topic = f"/{self.veh}/joy_mapper_node/car_cmd"
         self.pub_car_cmd = rospy.Publisher(
             car_cmd_topic,
@@ -50,7 +59,7 @@ class ObjectDetectionNode(DTROS):
             dt_topic_type=TopicType.DEBUG
         )
         
-        # Subscribers
+        # === Subscribers ===
         rospy.Subscriber(
             f"/{self.veh}/episode_start",
             EpisodeStart,
@@ -68,40 +77,59 @@ class ObjectDetectionNode(DTROS):
         
         self.bridge = CvBridge()
         
-        # Parameters
+        # === Parameters ===
         self.v_cruise = rospy.get_param("~speed", 0.4)
-        self.v_avoid = 0.2
+        self.v_avoid = 0.25  # Speed during avoidance
+        self.gain_omega = 4.0  # Braitenberg omega gain (reduced for smoother turns)
         self._debug = rospy.get_param("~debug", False)
         
-        # YOLO model
+        # === YOLO Model ===
         aido_eval = rospy.get_param("~AIDO_eval", False)
         self.log("AIDO EVAL VAR: " + str(aido_eval))
-        self.log("Starting model loading!")
+        self.log("Loading YOLO model...")
         self.model_wrapper = Wrapper(aido_eval)
-        self.log("Finished model loading!")
+        self.log("YOLO model loaded!")
         
-        # State
-        self.avoid_duckies = False
+        # === State ===
+        self.state = "CRUISE"  # CRUISE or AVOID
         self.frame_id = 0
+        self.last_v = self.v_cruise
         self.last_omega = 0.0
+        
+        # === Braitenberg Matrices (initialized on first image) ===
+        self.motor_left_matrix = None
+        self.motor_right_matrix = None
+        self.image_shape = None
         
         self.initialized = True
-        self.log("Initialized with AVOIDANCE mode!")
+        self.log("Initialized with YOLO + Braitenberg Fusion!")
     
     def cb_episode_start(self, msg):
-        self.avoid_duckies = False
+        """Reset state on new episode."""
+        self.state = "CRUISE"
+        self.last_v = self.v_cruise
         self.last_omega = 0.0
+        self.log("Episode started - reset to CRUISE mode")
+    
+    def _init_braitenberg_matrices(self, shape):
+        """Initialize Braitenberg matrices for given image shape."""
+        if self.image_shape != shape:
+            self.image_shape = shape
+            self.motor_left_matrix = get_motor_left_matrix(shape)
+            self.motor_right_matrix = get_motor_right_matrix(shape)
+            self.log(f"Braitenberg matrices initialized for shape {shape}")
     
     def image_cb(self, image_msg):
+        """Main callback for processing camera images."""
         if not self.initialized:
             return
         
-        # Frame skipping
+        # Frame skipping for performance
         self.frame_id += 1
         self.frame_id = self.frame_id % (1 + NUMBER_FRAMES_SKIPPED())
         if self.frame_id != 0:
             # Continue with last command
-            self.pub_car_cmd_avoidance(self.avoid_duckies, self.last_omega, image_msg.header)
+            self._publish_cmd(self.last_v, self.last_omega, image_msg.header)
             return
         
         # Decode image
@@ -114,15 +142,21 @@ class ObjectDetectionNode(DTROS):
         rgb = bgr[..., ::-1]
         H, W = rgb.shape[:2]
         
+        # Initialize Braitenberg matrices if needed
+        self._init_braitenberg_matrices((H, W))
+        
         # Resize for YOLO
         rgb_resized = cv2.resize(rgb, (IMAGE_SIZE, IMAGE_SIZE))
         
-        # Run YOLO
+        # Run YOLO detection
         bboxes, classes, scores = self.model_wrapper.predict(rgb_resized)
         
-        # Filter detections
-        detected_bboxes = []
-        for i, (bbox, cls, score) in enumerate(zip(bboxes, classes, scores)):
+        # Filter and scale detections
+        critical_bboxes = []
+        all_bboxes = []
+        
+        for bbox, cls, score in zip(bboxes, classes, scores):
+            # Apply filters
             if not filter_by_classes(int(cls)):
                 continue
             if not filter_by_scores(float(score)):
@@ -130,7 +164,7 @@ class ObjectDetectionNode(DTROS):
             if not filter_by_bboxes(tuple(map(int, bbox))):
                 continue
             
-            # Scale bbox to original size
+            # Scale bbox to original image size
             scale_x = W / IMAGE_SIZE
             scale_y = H / IMAGE_SIZE
             scaled_bbox = [
@@ -139,76 +173,101 @@ class ObjectDetectionNode(DTROS):
                 bbox[2] * scale_x,
                 bbox[3] * scale_y
             ]
-            detected_bboxes.append((scaled_bbox, int(cls)))
+            all_bboxes.append(scaled_bbox)
+            
+            # Check if in critical zone (bottom 1/3)
+            if is_in_critical_zone(scaled_bbox, H):
+                critical_bboxes.append(scaled_bbox)
         
-        # Decide avoidance
-        if len(detected_bboxes) > 0:
-            # Compute omega based on duckie position
-            omega = self._compute_avoidance_omega(detected_bboxes, W)
-            self.avoid_duckies = True
+        # Decide mode and compute commands
+        if len(critical_bboxes) > 0:
+            # AVOID mode: Use Braitenberg on WHITE mask
+            self.state = "AVOID"
+            v, omega = self._braitenberg_control(critical_bboxes, H, W)
+            self.last_v = v
             self.last_omega = omega
-            self.log(f"Duckie detected! Avoiding with omega={omega:.2f}")
+            self.log(f"BRAITENBERG: v={v:.2f}, omega={omega:.2f}")
         else:
-            self.avoid_duckies = False
+            # CRUISE mode: Go straight
+            self.state = "CRUISE"
+            self.last_v = self.v_cruise
             self.last_omega = 0.0
         
         # Publish command
-        self.pub_car_cmd_avoidance(self.avoid_duckies, self.last_omega, image_msg.header)
+        self._publish_cmd(self.last_v, self.last_omega, image_msg.header)
         
-        # Debug image
+        # Debug visualization
         if self._debug:
-            self._publish_debug_image(rgb, detected_bboxes, H, W)
+            self._publish_debug_image(rgb, all_bboxes, critical_bboxes, H, W)
     
-    def _compute_avoidance_omega(self, bboxes, image_width):
+    def _braitenberg_control(self, bboxes, H, W):
         """
-        Compute steering based on duckie position.
-        Duckie on left -> turn right (negative omega)
-        Duckie on right -> turn left (positive omega)
+        Compute motor commands using Braitenberg algorithm.
+        
+        1. Create WHITE mask from bounding boxes
+        2. Multiply mask with motor matrices
+        3. Compute differential drive (v, omega)
         """
-        center_x_sum = 0
-        for bbox, _ in bboxes:
-            x1, y1, x2, y2 = bbox
-            center_x = (x1 + x2) / 2
-            center_x_sum += center_x
+        # Create WHITE mask from duckie bounding boxes
+        mask = create_white_mask((H, W), bboxes)
         
-        avg_center_x = center_x_sum / len(bboxes)
+        # Normalize mask to [0, 1]
+        mask_norm = mask.astype(np.float32) / 255.0
         
-        # Normalize: left=-1, center=0, right=1
-        normalized_x = (avg_center_x - image_width / 2) / (image_width / 2)
+        # Element-wise multiply with motor matrices and sum
+        left_signal = np.sum(mask_norm * self.motor_left_matrix)
+        right_signal = np.sum(mask_norm * self.motor_right_matrix)
         
-        # Invert and apply gain
-        omega = normalized_x * 3.0
+        # Normalize by total white area
+        total_white = max(np.sum(mask_norm), 1.0)
+        left_norm = left_signal / total_white
+        right_norm = right_signal / total_white
         
-        return omega
+        # Differential drive conversion
+        # v = constant avoid speed (keep moving forward)
+        # omega = difference between left and right signals
+        v = self.v_avoid
+        omega = (left_norm - right_norm) * self.gain_omega
+        
+        # Clamp omega to reasonable range
+        omega = np.clip(omega, -4.0, 4.0)
+        
+        return v, omega
     
-    def pub_car_cmd_avoidance(self, avoid, omega, header):
+    def _publish_cmd(self, v, omega, header):
+        """Publish velocity command to robot."""
         msg = Twist2DStamped()
         msg.header = header
-        
-        if avoid:
-            msg.v = self.v_avoid
-            msg.omega = omega
-        else:
-            msg.v = self.v_cruise
-            msg.omega = 0.0
-        
+        msg.v = v
+        msg.omega = omega
         self.pub_car_cmd.publish(msg)
     
-    def _publish_debug_image(self, rgb, detected_bboxes, H, W):
-        colors = {0: (0, 255, 255), 1: (0, 165, 255), 2: (0, 250, 0), 3: (0, 0, 255)}
+    def _publish_debug_image(self, rgb, all_bboxes, critical_bboxes, H, W):
+        """Publish debug visualization image."""
         debug_img = rgb.copy()
         font = cv2.FONT_HERSHEY_SIMPLEX
         
-        for bbox, cls in detected_bboxes:
+        # Draw critical zone line (at 2H/3)
+        critical_y = (2 * H) // 3
+        cv2.line(debug_img, (0, critical_y), (W, critical_y), (255, 0, 255), 2)
+        cv2.putText(debug_img, "CRITICAL ZONE", (10, critical_y + 20), font, 0.5, (255, 0, 255), 1)
+        
+        # Draw all detections in yellow
+        for bbox in all_bboxes:
             x1, y1, x2, y2 = map(int, bbox)
-            color = colors.get(cls, (255, 255, 255))
-            cv2.rectangle(debug_img, (x1, y1), (x2, y2), color, 2)
+            cv2.rectangle(debug_img, (x1, y1), (x2, y2), (0, 255, 255), 2)
+        
+        # Highlight critical detections in red
+        for bbox in critical_bboxes:
+            x1, y1, x2, y2 = map(int, bbox)
+            cv2.rectangle(debug_img, (x1, y1), (x2, y2), (0, 0, 255), 3)
         
         # State text
-        state = "AVOID" if self.avoid_duckies else "CRUISE"
-        state_color = (0, 0, 255) if self.avoid_duckies else (0, 255, 0)
-        cv2.putText(debug_img, f"State: {state}", (10, 30), font, 1, state_color, 2)
+        state_color = (0, 0, 255) if self.state == "AVOID" else (0, 255, 0)
+        cv2.putText(debug_img, f"State: {self.state} (Braitenberg)", (10, 30), font, 0.8, state_color, 2)
+        cv2.putText(debug_img, f"v={self.last_v:.2f} w={self.last_omega:.2f}", (10, 60), font, 0.7, (255, 255, 255), 2)
         
+        # Convert to BGR and publish
         bgr = debug_img[..., ::-1]
         msg = self.bridge.cv2_to_compressed_imgmsg(bgr)
         self.pub_detections_image.publish(msg)
