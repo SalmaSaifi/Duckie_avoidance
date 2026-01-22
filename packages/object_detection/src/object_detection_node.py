@@ -282,11 +282,6 @@ class ObjectDetectionNode(DTROS):
             state_color = (0, 255, 0)  # Green
         
         cv2.putText(debug_img, f"State: {state_label}", (10, 30), font, 0.8, state_color, 2)
-        cv2.putText(debug_img, f"v={self.last_v:.2f} omega={self.last_omega:.2f}", (10, 60), font, 0.7, (255, 255, 255), 2)
-        
-        # Show explicit omega=0 message when in CRUISE
-        if self.state == "CRUISE":
-            cv2.putText(debug_img, "STRAIGHT (omega=0)", (10, 90), font, 0.6, (0, 255, 0), 2)
         
         # Convert to BGR and publish
         bgr = debug_img[..., ::-1]
