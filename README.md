@@ -1,4 +1,4 @@
-# Duckie Avoidance
+# Autonomous Navigation and Obstacle Avoidance on Duckietown Platform
 
 ## Context
 
